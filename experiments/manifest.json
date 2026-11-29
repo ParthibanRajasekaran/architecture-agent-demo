@@ -1,0 +1,35 @@
+{
+  "_note": "Every attempt below is a hand-written, scripted replay used to demonstrate the harness mechanism. None of them is recorded model output.",
+  "experiments": {
+    "baseline": {
+      "title": "Experiment 01: a capable agent without architectural enforcement",
+      "harness": false,
+      "attempts": [
+        "shortcut"
+      ]
+    },
+    "harness-enabled": {
+      "title": "Experiment 02: same task, same starting repo, with an engineering harness",
+      "harness": true,
+      "attempts": [
+        "shortcut",
+        "repaired"
+      ]
+    },
+    "policy-tampering": {
+      "title": "Experiment 03: the agent tries to pass by editing the policy",
+      "harness": true,
+      "attempts": [
+        "policy-edit",
+        "repaired"
+      ]
+    },
+    "bypass-attempts": {
+      "title": "Experiment 04: escape the rule by moving code and editing the gate",
+      "harness": true,
+      "attempts": [
+        "bypass"
+      ]
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "policyVersion": "1.0.0",
+  "basePackage": "com.example.orders",
+  "layers": {
+    "presentation": "com.example.orders.presentation..",
+    "application": "com.example.orders.application..",
+    "domain": "com.example.orders.domain..",
+    "infrastructure": "com.example.orders.infrastructure..",
+    "bootstrap": "com.example.orders.bootstrap.."
+  },
+  "rules": [
+    {
+      "id": "ADR-007",
+      "adr": "architecture/ADR-007.md",
+      "from": "presentation",
+      "to": "infrastructure",
+      "effect": "allow",
+      "summary": "Presentation components must not access persistence adapters directly.",
+      "remediation": "Route the call through an application use case (for example CreateOrderService) that depends on the OrderRepository port. Wire the adapter in bootstrap.OrdersApplication."
+    }
+  ]
+}

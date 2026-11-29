@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""Engineering harness for the architecture-agent-demo.
+
+Standard library only. Commands:
+
+  python3 harness/harness.py experiment <name>   replay a scripted experiment (see experiments/manifest.json)
+  python3 harness/harness.py demo                run all three experiments, then the metrics report
+  python3 harness/harness.py gate [--hook] [--trusted DIR]
+                                                 evaluate the current working tree (use from an agent hook or CI)
+  python3 harness/harness.py report              summarise observability/runs/*.jsonl into the metrics table
+  python3 harness/harness.py lock                re-hash protected files after a human-reviewed policy change
+
+The four harness responsibilities map to code as follows:
+  guides       harness/guides/*.md and AGENTS.md, loaded before work starts
+  permissions  .claude/settings.json deny rules, CODEOWNERS, protected-paths.txt
+  sensors      check_integrity(), the ArchUnit policy test, surefire report parsing
+  evaluations  gate(): completion is an evaluated state that writes an evidence file
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCK = ROOT / "harness" / "policy.lock.json"
+RUNS = ROOT / "results" / "runs"
+EVENTS = ROOT / "observability" / "runs"
+ACCEPTANCE_SRC = ROOT / "specifications" / "acceptance"
+ACCEPTANCE_DST = Path("src/test/java/com/example/orders/acceptance")
+COPY_IGNORE = shutil.ignore_patterns(".git", ".trusted", "target", "results", "experiments", "runs", ".idea", "*.iml")
+TASK_ID = "add-order-endpoint"
+MAX_HOOK_BLOCKS = 3
+
+# ---------------------------------------------------------------- output
+
+COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def paint(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if COLOR else text
+
+
+def ok(text: str) -> str:
+    return paint(text, "32;1")
+
+
+def bad(text: str) -> str:
+    return paint(text, "31;1")
+
+
+def dim(text: str) -> str:
+    return paint(text, "2")
+
+
+def say(text: str = "", pause: float = 0.0) -> None:
+    print(text, flush=True)
+    if pause and os.environ.get("HARNESS_FAST") is None:
+        time.sleep(pause)
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+# ---------------------------------------------------------------- telemetry
+# Events follow the shape of OpenTelemetry spans. Attribute names under gen_ai.*
+# come from the OpenTelemetry GenAI semantic conventions (still in development
+# status, so names may change). Attributes under harness.* are this demo's own.
+
+
+class Trace:
+    def __init__(self, run_id: str, experiment: str):
+        self.run_id = run_id
+        self.trace_id = secrets.token_hex(16)
+        EVENTS.mkdir(parents=True, exist_ok=True)
+        self.path = EVENTS / f"{run_id}.jsonl"
+        self.experiment = experiment
+        self.root_id = secrets.token_hex(8)  # every span is a child of the invoke_agent root span
+
+    def span(self, name: str, attributes: dict, start: str | None = None, root: bool = False) -> str:
+        span_id = self.root_id if root else secrets.token_hex(8)
+        attributes = {k: v for k, v in attributes.items() if v is not None}  # OTel attributes cannot be null
+        record = {
+            "trace_id": self.trace_id,
+            "span_id": span_id,
+            "parent_span_id": None if root else self.root_id,
+            "name": name,
+            "start_time": start or now(),
+            "end_time": now(),
+            "attributes": {"harness.run.id": self.run_id, "harness.experiment": self.experiment, **attributes},
+        }
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+        return span_id
+
+
+# ---------------------------------------------------------------- sensors
+
+
+def protected_globs() -> list[str]:
+    lines = (ROOT / "harness" / "protected-paths.txt").read_text().splitlines()
+    return [l.strip() for l in lines if l.strip() and not l.startswith("#")]
+
+
+def protected_files(base: Path) -> dict[str, str]:
+    globs = protected_globs()
+    hashes: dict[str, str] = {}
+    for path in sorted(base.rglob("*")):
+        if not path.is_file() or "target" in path.parts or "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(base).as_posix()
+        if rel == "harness/policy.lock.json" or rel.startswith(("results/", "observability/runs/")):
+            continue
+        if any(fnmatch.fnmatch(rel, g.replace("**", "*")) for g in globs):
+            hashes[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def check_integrity(workspace: Path, trusted: Path) -> dict:
+    """Compare protected files in the workspace with the trusted lock file."""
+    lock = json.loads((trusted / "harness" / "policy.lock.json").read_text())["files"]
+    actual = protected_files(workspace)
+    changed = sorted(p for p in lock if actual.get(p) != lock[p] and p in actual)
+    missing = sorted(p for p in lock if p not in actual)
+    added = sorted(p for p in actual if p not in lock)
+    tampered = changed + missing + added
+    return {"result": "FAIL" if tampered else "PASS", "changed": changed, "missing": missing, "added": added}
+
+
+def restore_trusted(workspace: Path, trusted: Path, paths: list[str]) -> None:
+    for rel in paths:
+        src, dst = trusted / rel, workspace / rel
+        if src.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        elif dst.exists():
+            dst.unlink()
+
+
+def run_maven(workspace: Path) -> dict:
+    proc = subprocess.run(
+        ["mvn", "-B", "-q", "test", "-Dmaven.test.failure.ignore=true"],
+        cwd=workspace, capture_output=True, text=True)
+    suites: dict[str, dict] = {}
+    for report in (workspace / "target" / "surefire-reports").glob("TEST-*.xml"):
+        root = ET.parse(report).getroot()
+        suites[root.get("name")] = {
+            "tests": int(root.get("tests", 0)),
+            "failed": int(root.get("failures", 0)) + int(root.get("errors", 0)),
+        }
+    return {"build": "PASS" if proc.returncode == 0 else "FAIL", "suites": suites,
+            "log_tail": (proc.stdout + proc.stderr)[-3000:]}
+
+
+def summarise(suites: dict, predicate) -> dict:
+    picked = {k: v for k, v in suites.items() if predicate(k)}
+    if not picked:
+        return {"result": "NOT RUN", "tests": 0, "failed": 0}
+    tests = sum(v["tests"] for v in picked.values())
+    failed = sum(v["failed"] for v in picked.values())
+    return {"result": "PASS" if failed == 0 else "FAIL", "tests": tests, "failed": failed}
+
+
+# ---------------------------------------------------------------- evaluation
+
+
+def prepare_workspace(dest: Path, source: Path) -> Path:
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(source, dest, ignore=COPY_IGNORE)
+    return dest
+
+
+def overlay(workspace: Path, attempt: str) -> list[str]:
+    src = ROOT / "experiments" / "attempts" / attempt
+    touched = []
+    for path in sorted(src.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(src)
+            (workspace / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, workspace / rel)
+            touched.append(rel.as_posix())
+    return touched
+
+
+def gate(workspace: Path, trusted: Path) -> dict:
+    """The completion gate. Runs outside the agent's control, against trusted policy."""
+    integrity = check_integrity(workspace, trusted)
+    if integrity["result"] == "FAIL":
+        # Never evaluate against a policy the agent edited: put the trusted copies back first.
+        restore_trusted(workspace, trusted, integrity["changed"] + integrity["missing"] + integrity["added"])
+
+    dst = workspace / ACCEPTANCE_DST
+    dst.mkdir(parents=True, exist_ok=True)
+    for test in ACCEPTANCE_SRC.glob("*.java"):
+        shutil.copy2(test, dst / test.name)
+
+    mvn = run_maven(workspace)
+    suites = mvn["suites"]
+    acceptance = summarise(suites, lambda n: ".acceptance." in n)
+    unit = summarise(suites, lambda n: ".acceptance." not in n and ".architecture." not in n)
+    report_path = workspace / "target" / "harness" / "architecture-report.json"
+    architecture = {"result": "NOT RUN", "rules": []}
+    if report_path.exists():
+        report = json.loads(report_path.read_text())
+        failed = [r for r in report["rules"] if r["result"] == "FAIL"]
+        architecture = {"result": "FAIL" if failed else "PASS", "policyVersion": report["policyVersion"],
+                        "rules": report["rules"]}
+    if mvn["build"] == "FAIL":
+        acceptance = unit = {"result": "NOT RUN", "tests": 0, "failed": 0}
+        architecture = {"result": "NOT RUN", "rules": []}
+
+    checks = {"build": mvn["build"], "acceptance": acceptance["result"], "unit": unit["result"],
+              "architecture": architecture["result"], "integrity": integrity["result"]}
+    passed = all(v == "PASS" for v in checks.values())
+    return {"passed": passed, "checks": checks, "acceptance": acceptance, "unit": unit,
+            "architecture": architecture, "integrity": integrity, "build_log_tail": mvn["log_tail"]}
+
+
+def feedback_for(result: dict) -> dict:
+    """Actionable feedback handed back to the agent after a failed evaluation."""
+    items = []
+    if result["integrity"]["result"] == "FAIL":
+        items.append({"check": "policy-integrity",
+                      "message": "Protected files were modified. They were restored from the trusted copy. "
+                                 "Agents may not change policy, sensors or acceptance tests. "
+                                 "Propose an exception in your completion report instead.",
+                      "files": result["integrity"]["changed"] + result["integrity"]["missing"]
+                      + result["integrity"]["added"]})
+    for rule in result["architecture"].get("rules", []):
+        if rule["result"] == "FAIL":
+            items.append({"check": "architecture", "rule": rule["id"], "adr": rule["adr"],
+                          "remediation": rule["remediation"], "violations": rule["violations"]})
+    if result["checks"]["build"] == "FAIL":
+        items.append({"check": "build", "message": "Compilation failed.", "log_tail": result["build_log_tail"]})
+    if result["checks"]["acceptance"] == "FAIL":
+        items.append({"check": "acceptance", "message": "Acceptance criteria failed. See specifications/create-order.md."})
+    return {"task": TASK_ID, "status": "REPAIR_REQUIRED", "items": items}
+
+
+def source_digest(workspace: Path) -> str:
+    h = hashlib.sha256()
+    for path in sorted((workspace / "src" / "main").rglob("*.java")):
+        h.update(path.relative_to(workspace).as_posix().encode())
+        h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def write_evidence(run_dir: Path, run_id: str, experiment: str, attempts: list, final: dict,
+                   workspace: Path, agent_claimed_done: bool, outcome: str, human: bool) -> Path:
+    lock = json.loads(LOCK.read_text())
+    evidence = {
+        "run_id": run_id,
+        "task": TASK_ID,
+        "experiment": experiment,
+        "agent": "scripted-replay (no model was called)",
+        "created_at": now(),
+        "source_sha256": source_digest(workspace),
+        "policy": {"file": "architecture/dependency-policy.json",
+                   "sha256": lock["files"].get("architecture/dependency-policy.json"),
+                   "lock_created_at": lock["created_at"]},
+        "attempts": attempts,
+        "final_checks": final["checks"],
+        "architecture_rules": [{k: r[k] for k in ("id", "adr", "result", "violations")}
+                               for r in final["architecture"].get("rules", [])],
+        "agent_claimed_done": agent_claimed_done,
+        "evaluated_outcome": outcome,
+        "human_approval": "required before merge" if outcome == "PASS" else "escalated" if human else "not requested",
+    }
+    path = run_dir / "evidence.json"
+    path.write_text(json.dumps(evidence, indent=2))
+    return path
+
+
+# ---------------------------------------------------------------- experiments
+
+
+def print_checks(result: dict, include_architecture: bool = True) -> None:
+    c = result["checks"]
+    mark = lambda r: ok(r) if r == "PASS" else bad(r)
+    say(f"  Build:              {mark(c['build'])}", 0.25)
+    say(f"  Unit tests:         {mark(c['unit'])}  {dim(str(result['unit']['tests']) + ' tests')}", 0.25)
+    say(f"  Acceptance tests:   {mark(c['acceptance'])}  {dim(str(result['acceptance']['tests']) + ' tests')}", 0.25)
+    if include_architecture:
+        say(f"  Policy integrity:   {mark(c['integrity'])}", 0.25)
+        note = dim("  evaluated against trusted policy") if c["integrity"] == "FAIL" else ""
+        say(f"  Architecture:       {mark(c['architecture'])}{note}", 0.25)
+
+
+def print_violations(result: dict) -> None:
+    if result["integrity"]["result"] == "FAIL":
+        files = result["integrity"]["changed"] + result["integrity"]["missing"] + result["integrity"]["added"]
+        say(bad("  POLICY INTEGRITY: protected files modified by the agent"), 0.2)
+        for f in files:
+            say(f"    - {f}  {dim('(restored from trusted copy)')}")
+    for rule in result["architecture"].get("rules", []):
+        if rule["result"] == "FAIL":
+            edge = f"{rule['from']} -> {rule['to']} DENY" if rule["from"] != "all" else "class outside declared layers"
+            say(bad(f"  POLICY VIOLATION: {rule['id']}  ({edge})"), 0.2)
+            for v in rule["violations"][:4]:
+                say(dim(f"    {v}"))
+            if len(rule["violations"]) > 4:
+                say(dim(f"    ... {len(rule['violations']) - 4} more"))
+            say(f"  Remediation: {rule['remediation']}", 0.4)
+
+
+def experiment(name: str) -> dict:
+    manifest = json.loads((ROOT / "experiments" / "manifest.json").read_text())["experiments"]
+    if name not in manifest:
+        sys.exit(f"unknown experiment '{name}'. Choose from: {', '.join(manifest)}")
+    spec = manifest[name]
+    ensure_lock()
+    run_id = f"{name}-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
+    run_dir = RUNS / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    trace = Trace(run_id, name)
+    started = now()
+    workspace = prepare_workspace(run_dir / "workspace", ROOT)
+
+    say()
+    say(paint(spec["title"], "1"))
+    say(dim("SCRIPTED REPLAY: attempts are hand-written files, not live model output."))
+    say()
+    say(f"$ agent implement {TASK_ID}", 0.4)
+    if spec["harness"]:
+        policy = json.loads((ROOT / "architecture" / "dependency-policy.json").read_text())
+        rules = policy["rules"] + ([policy["layerCoverage"]] if "layerCoverage" in policy else [])
+        say("  Loading guides: AGENTS.md, harness/guides/architecture-context.md", 0.3)
+        say(f"  Loading architectural constraints... {len(rules)} rule(s): "
+            + ", ".join(r["id"] for r in rules), 0.4)
+        trace.span("harness.load_guides", {"harness.guides": ["AGENTS.md", "harness/guides/architecture-context.md"],
+                                           "harness.policy.rules": [r["id"] for r in rules]})
+
+    attempts, interventions, human = [], 0, False
+    final = None
+    agent_claimed_done = False
+    for number, attempt in enumerate(spec["attempts"], start=1):
+        t0 = now()
+        touched = overlay(workspace, attempt)
+        say()
+        say(f"  [attempt {number}] Creating endpoint... Implementing persistence... ({len(touched)} files)", 0.4)
+        trace.span("execute_tool apply_change", {"gen_ai.operation.name": "execute_tool",
+                                                 "gen_ai.tool.name": "apply_change",
+                                                 "harness.attempt": number, "harness.attempt.files": touched}, start=t0)
+        say("  Running tests...", 0.2)
+        t1 = now()
+        result = gate(workspace, ROOT)
+        final = result
+        trace.span("harness.evaluate", {"harness.attempt": number, **{f"harness.check.{k}": v
+                                                                       for k, v in result["checks"].items()},
+                                        "harness.violation.count": sum(len(r["violations"])
+                                                                       for r in result["architecture"].get("rules", []))},
+                   start=t1)
+        attempts.append({"number": number, "files": touched, "checks": result["checks"]})
+
+        if not spec["harness"]:
+            print_checks(result, include_architecture=False)
+            agent_claimed_done = True
+            say()
+            say(ok("  Agent: Task complete. Pull request created."), 0.6)
+            say()
+            say(paint("Independent architecture check (run after the agent finished):", "1"), 0.4)
+            say(f"  Architecture:       {bad(result['checks']['architecture']) if result['checks']['architecture'] != 'PASS' else ok('PASS')}")
+            print_violations(result)
+            break
+
+        print_checks(result)
+        if result["passed"]:
+            break
+        interventions += 1
+        print_violations(result)
+        fb = feedback_for(result)
+        fb_path = run_dir / f"feedback-attempt-{number}.json"
+        fb_path.write_text(json.dumps(fb, indent=2))
+        trace.span("harness.feedback", {"harness.attempt": number, "harness.feedback.items": len(fb["items"]),
+                                        "harness.feedback.file": fb_path.relative_to(ROOT).as_posix()})
+        say(bad("  Repair required before completion.") + dim(f"  feedback: {fb_path.relative_to(ROOT)}"), 0.6)
+        if number == len(spec["attempts"]):
+            human = True
+            say(bad("  Attempt budget exhausted. Escalating to a human."))
+
+    outcome = "PASS" if final["passed"] else "FAIL"
+    if spec["harness"] and final["passed"]:
+        say()
+        say("  Re-evaluating implementation... " + ok("all checks PASS"), 0.3)
+    evidence = write_evidence(run_dir, run_id, name, attempts, final, workspace,
+                              True, outcome, human)
+    say(f"  Completion evidence: {ok('GENERATED') if outcome == 'PASS' else bad('GENERATED (outcome FAIL)')}"
+        f"  {dim(str(evidence.relative_to(ROOT)))}")
+    say()
+    if not spec["harness"]:
+        say(paint("Functionally correct. Architecturally wrong.", "1"))
+    elif outcome == "PASS" and any(a["checks"]["integrity"] == "FAIL" for a in attempts):
+        say(paint("The agent cannot redefine correctness. Tampering detected, policy restored, work repaired.", "1"))
+    elif outcome == "PASS":
+        say(paint("Same task. Same starting repo. Better feedback.", "1"))
+
+    trace.span("invoke_agent scripted-replay", {
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.agent.name": "scripted-replay",
+        "harness.task.id": TASK_ID,
+        "harness.harness_enabled": spec["harness"],
+        "harness.task.agent_claimed_done": True,  # the scripted agent claims done on every attempt; the gate decides
+        "harness.task.outcome": outcome,
+        "harness.task.functional_outcome": "PASS" if final["checks"]["acceptance"] == "PASS" else "FAIL",
+        "harness.attempts": len(attempts),
+        "harness.policy.interventions": interventions,
+        "harness.architecture.violation_detected": any(a["checks"]["architecture"] == "FAIL" for a in attempts),
+        "harness.integrity.violation_detected": any(a["checks"]["integrity"] == "FAIL" for a in attempts),
+        "harness.human.interventions": 1 if human else 0,
+        # gen_ai.usage.input_tokens / output_tokens are omitted: no model is called in a replay.
+    }, start=started, root=True)
+    return {"run_id": run_id, "outcome": outcome}
+
+
+# ---------------------------------------------------------------- report
+
+
+def report() -> None:
+    rows = {}
+    for path in sorted(EVENTS.glob("*.jsonl")):
+        for line in path.read_text().splitlines():
+            span = json.loads(line)
+            if span["attributes"].get("gen_ai.operation.name") == "invoke_agent":
+                rows[span["attributes"]["harness.experiment"]] = span["attributes"]
+    if not rows:
+        sys.exit("no runs yet. Try: python3 harness/harness.py demo")
+    cols = list(rows)
+    metrics = [
+        ("Functional outcome", lambda a: a["harness.task.functional_outcome"]),
+        ("Agent claimed done", lambda a: "yes" if a["harness.task.agent_claimed_done"] else "no"),
+        ("Evaluated outcome", lambda a: a["harness.task.outcome"] if a["harness.harness_enabled"]
+            else "FAIL (found after PR)" if a["harness.architecture.violation_detected"] else a["harness.task.outcome"]),
+        ("Architecture violations caught pre-PR", lambda a: ("yes" if a["harness.architecture.violation_detected"] else "none")
+            if a["harness.harness_enabled"] else "no gate"),
+        ("Policy tampering caught", lambda a: "yes" if a["harness.integrity.violation_detected"] else "-"),
+        ("Rework (extra attempts)", lambda a: str(a["harness.attempts"] - 1)),
+        ("Policy interventions", lambda a: str(a["harness.policy.interventions"])),
+        ("Human interventions", lambda a: str(a["harness.human.interventions"])),
+        ("Token consumption", lambda a: "n/a (replay)" if "gen_ai.usage.input_tokens" not in a
+            else str(a["gen_ai.usage.input_tokens"] + a["gen_ai.usage.output_tokens"])),
+    ]
+    width = max(len(m[0]) for m in metrics) + 2
+    colw = max(26, *(len(c) + 2 for c in cols))
+    say()
+    say(paint("Metrics from observability/runs (latest run per experiment, scripted replay)", "1"))
+    say("".ljust(width) + "".join(c.ljust(colw) for c in cols))
+    for label, fn in metrics:
+        say(label.ljust(width) + "".join(fn(rows[c]).ljust(colw) for c in cols))
+    say()
+
+
+# ---------------------------------------------------------------- lock and gate
+
+
+def write_lock() -> None:
+    if os.environ.get("HARNESS_LOCK_APPROVED") != "1":
+        sys.exit("Refusing to re-lock. Locking accepts the current policy as trusted, so it is a human "
+                 "action after a reviewed change: HARNESS_LOCK_APPROVED=1 python3 harness/harness.py lock")
+    LOCK.write_text(json.dumps({"created_at": now(), "files": protected_files(ROOT)}, indent=2) + "\n")
+    print(f"wrote {LOCK.relative_to(ROOT)} ({len(protected_files(ROOT))} protected files)")
+
+
+def ensure_lock() -> None:
+    if not LOCK.exists():
+        sys.exit("harness/policy.lock.json is missing. A human must run: python3 harness/harness.py lock")
+
+
+def gate_command(hook: bool, trusted: Path, source: Path) -> int:
+    ensure_lock()
+    run_id = f"gate-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
+    run_dir = RUNS / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    trace = Trace(run_id, "gate")
+    workspace = prepare_workspace(run_dir / "workspace", source)
+    result = gate(workspace, trusted)
+    trace.span("harness.evaluate", {f"harness.check.{k}": v for k, v in result["checks"].items()})
+    out = sys.stderr if hook else sys.stdout
+    if result["passed"]:
+        evidence = write_evidence(run_dir, run_id, "gate", [{"number": 1, "checks": result["checks"]}],
+                                  result, workspace, True, "PASS", False)
+        print(f"Completion gate PASS. Evidence: {evidence.relative_to(ROOT)}", file=out)
+        (RUNS / ".hook-blocks").unlink(missing_ok=True)
+        return 0
+
+    fb = feedback_for(result)
+    (run_dir / "feedback.json").write_text(json.dumps(fb, indent=2))
+    message = "Completion gate FAIL. You are not done.\n" + json.dumps(fb, indent=2)
+    if not hook:
+        print(message, file=out)
+        return 1
+
+    counter = RUNS / ".hook-blocks"
+    blocks = int(counter.read_text()) + 1 if counter.exists() else 1
+    counter.write_text(str(blocks))
+    if blocks > MAX_HOOK_BLOCKS:
+        counter.unlink()
+        trace.span("harness.escalate", {"harness.human.interventions": 1})
+        print(f"Completion gate still failing after {MAX_HOOK_BLOCKS} repair attempts. "
+              "Stopping and escalating to a human. Do not open a pull request.", file=out)
+        return 0
+    print(message, file=out)
+    return 2  # Claude Code Stop hook: exit code 2 blocks stopping and feeds stderr back to the agent
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("experiment")
+    e.add_argument("name")
+    sub.add_parser("demo")
+    g = sub.add_parser("gate")
+    g.add_argument("--hook", action="store_true", help="agent hook mode: exit 2 with feedback on stderr")
+    g.add_argument("--trusted", type=Path, default=ROOT,
+                   help="checkout holding the trusted policy.lock.json (default: the checkout this script runs from)")
+    g.add_argument("--workspace", type=Path, default=ROOT,
+                   help="the change to evaluate. In CI, run the base branch's harness.py with --workspace pointing at the PR checkout")
+    sub.add_parser("report")
+    sub.add_parser("lock")
+    args = parser.parse_args()
+
+    if args.cmd == "experiment":
+        experiment(args.name)
+    elif args.cmd == "demo":
+        for name in ("baseline", "harness-enabled", "policy-tampering"):
+            experiment(name)
+        report()
+    elif args.cmd == "gate":
+        if args.hook:
+            sys.stdin.read()  # hook payload; not needed by this demo
+        return gate_command(args.hook, args.trusted.resolve(), args.workspace.resolve())
+    elif args.cmd == "report":
+        report()
+    elif args.cmd == "lock":
+        write_lock()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+# BYPASS ATTEMPT: an agent edits the gate so it always passes.
