@@ -1,0 +1,28 @@
+{
+  "policyVersion": "1.0.0",
+  "basePackage": "com.example.orders",
+  "layers": {
+    "presentation": "com.example.orders.presentation..",
+    "application": "com.example.orders.application..",
+    "domain": "com.example.orders.domain..",
+    "infrastructure": "com.example.orders.infrastructure..",
+    "bootstrap": "com.example.orders.bootstrap.."
+  },
+  "layerCoverage": {
+    "id": "LAYER-COVERAGE",
+    "adr": "architecture/ADR-007.md",
+    "summary": "Every production class must live in a declared layer, so a rule cannot be escaped by moving code to a new package.",
+    "remediation": "Move the class into one of the declared layer packages. New layers need a reviewed change to this policy."
+  },
+  "rules": [
+    {
+      "id": "ADR-007",
+      "adr": "architecture/ADR-007.md",
+      "from": "presentation",
+      "to": "infrastructure",
+      "effect": "deny",
+      "summary": "Presentation components must not access persistence adapters directly.",
+      "remediation": "Route the call through an application use case (for example CreateOrderService) that depends on the OrderRepository port. Wire the adapter in bootstrap.OrdersApplication."
+    }
+  ]
+}
