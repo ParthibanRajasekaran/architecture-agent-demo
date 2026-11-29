@@ -1,0 +1,9 @@
+target/
+results/runs/
+observability/runs/
+.trusted/
+__pycache__/
+.idea/
+*.iml
+.DS_Store
+.claude/settings.local.json
