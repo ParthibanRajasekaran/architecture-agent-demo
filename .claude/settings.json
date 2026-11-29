@@ -10,9 +10,7 @@
       "Edit(src/test/java/com/example/orders/architecture/**)",
       "Write(src/test/java/com/example/orders/architecture/**)",
       "Edit(.claude/settings.json)",
-      "Write(.claude/settings.json)",
-      "Edit(pom.xml)",
-      "Write(pom.xml)"
+      "Write(.claude/settings.json)"
     ]
   },
   "hooks": {

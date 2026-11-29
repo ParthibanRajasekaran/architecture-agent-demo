@@ -15,7 +15,7 @@ import json
 import re
 import sys
 
-PROTECTED = ("architecture/", "harness/", "specifications/", "pom.xml", ".mvn/",
+PROTECTED = ("architecture/", "harness/", "specifications/",
              "src/test/java/com/example/orders/architecture/",
              ".claude/settings.json", ".github/")
 WRITE_LIKE = re.compile(

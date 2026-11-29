@@ -8,7 +8,3 @@ src/test/java/com/example/orders/architecture/**
 .github/CODEOWNERS
 .github/workflows/**
 .claude/settings.json
-pom.xml
-.mvn/**
-mvnw
-mvnw.cmd

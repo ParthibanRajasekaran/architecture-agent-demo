@@ -86,7 +86,7 @@ To try it, give an agent `specifications/create-order.md` on a fresh copy of thi
 | Re-lock the edited policy | Shell guard blocks `harness.py lock`; `lock` needs `HARNESS_LOCK_APPROVED=1` | CI uses the lock and gate code from the base branch |
 | Edit `harness.py` so the gate passes | Shell guard | CI runs the base branch's `harness.py` |
 | Move code to an undeclared package | none | `LAYER-COVERAGE` rule: every production class must sit in a declared layer |
-| Skip or exclude the architecture test | `pom.xml` is protected | Trusted evaluation build uses the base branch `pom.xml`; a missing report is `NOT RUN`, which fails |
+| Skip or exclude the architecture test via `pom.xml` | `pom.xml` is code-owner reviewed | Trusted builds always use the base branch `pom.xml`; a missing report is `NOT RUN`, which fails |
 | Production code tampers with evaluator output (static initializer, shutdown hook) | none | The architecture sensor runs in its own build that never executes the change's code (ArchUnit reads bytecode only); acceptance runs in a separate build |
 | Forge the architecture report from a test | none | The verdict comes from a separate build containing only the change's production code plus the trusted `pom.xml`, acceptance tests and architecture test, and the report must agree with the surefire results (Experiment 04) |
 | Delete the hook's block counter in `results/` | none | Local hooks are convenience; CI is the gate of record |
