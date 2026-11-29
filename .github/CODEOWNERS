@@ -1,0 +1,10 @@
+# Policy, sensors and acceptance tests are owned by humans.
+# Fork this repo? Replace the owner below with your own team.
+/architecture/                                   @ParthibanRajasekaran
+/harness/                                        @ParthibanRajasekaran
+/specifications/                                 @ParthibanRajasekaran
+/src/test/java/com/example/orders/architecture/  @ParthibanRajasekaran
+/.claude/settings.json                           @ParthibanRajasekaran
+/.github/                                        @ParthibanRajasekaran
+/pom.xml                                         @ParthibanRajasekaran
+/.mvn/                                           @ParthibanRajasekaran

@@ -1,0 +1,47 @@
+name: harness
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  scripted-demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Unit and architecture tests
+        run: mvn -B -q test
+      - name: Replay the four experiments
+        env:
+          HARNESS_FAST: "1"
+        run: python3 harness/harness.py demo
+
+  completion-gate:
+    # The independent evaluator. It runs the gate CODE, the protected-path list, the
+    # acceptance tests and the policy lock from the base branch (.trusted), and only
+    # evaluates the pull request's checkout as the workspace. A pull request therefore
+    # cannot approve its own policy or sensor change. Make this job a required status
+    # check and enable "Require review from Code Owners" in branch protection.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: .trusted
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Completion gate (trusted code, trusted policy)
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/harness-runs
+        run: python3 .trusted/harness/harness.py gate --workspace .

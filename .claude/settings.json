@@ -1,0 +1,42 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(architecture/**)",
+      "Write(architecture/**)",
+      "Edit(harness/**)",
+      "Write(harness/**)",
+      "Edit(specifications/**)",
+      "Write(specifications/**)",
+      "Edit(src/test/java/com/example/orders/architecture/**)",
+      "Write(src/test/java/com/example/orders/architecture/**)",
+      "Edit(.claude/settings.json)",
+      "Write(.claude/settings.json)",
+      "Edit(pom.xml)",
+      "Write(pom.xml)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/harness/guards/protect_paths.py\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/harness/harness.py\" gate --hook",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
+  }
+}
