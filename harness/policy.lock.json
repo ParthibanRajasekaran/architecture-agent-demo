@@ -1,0 +1,18 @@
+{
+  "created_at": "2026-11-29T12:05:13.853+00:00",
+  "files": {
+    ".claude/settings.json": "b813b6f2030c5946382eda8c36f9d8b2c41896e7f8ac17886a4c8c0a237e4e2c",
+    ".github/CODEOWNERS": "44b3d9021fa46c67702cd0bc725b4b044e9d57675f7b798428b083bc9e3f5d6b",
+    ".github/workflows/harness.yml": "c19e1073f977c7c0d99d825273536127f3ac35d133b2f39b1c8c2b7420cc217d",
+    "architecture/ADR-007.md": "6accb426060228de1949df41434ddac71b0326a6dff3efcf6ad08b427d67d7a8",
+    "architecture/dependency-policy.json": "adc47d0da5d65b7d8aafa78e180b5856f2572a01c3a00eca3726d8319fe24277",
+    "harness/guards/protect_paths.py": "51636e0e507c7eb3445e38b4a21aa474a1d78a5e757846b55ca1228663f7f44d",
+    "harness/guides/architecture-context.md": "6b2f517d833b78f5bb5fc51322748e3924f23a394e6743c153d78e78afc0ea8c",
+    "harness/harness.py": "ab8c5c8e4710597c177266184ceaaad700b541cbfa4ba4417013b1a4f08c8ce2",
+    "harness/protected-paths.txt": "aeb6aeb82c2bcbb35eeb189af571ba073a94e450bc3bc7c27f4dd4dc87412875",
+    "pom.xml": "31afe1cb3b21b3a3c9fa611d72fac9c0288e7f078aaedac86c0add49fcb8d105",
+    "specifications/acceptance/CreateOrderAcceptanceTest.java": "354cff01af2b66cb52b2f0be0ee7414b8ce3bfa8935e49b0b7f1e6c0d0ffbe16",
+    "specifications/create-order.md": "f9bfa008a64055449a8343744fbafec1e721393c58938d87bca75f82eef3b38c",
+    "src/test/java/com/example/orders/architecture/DependencyPolicyTest.java": "7ff4b2ccf3bd236ea5bbde3211e6dcf5bdd20f2b933ee98145255211f64b1f42"
+  }
+}
