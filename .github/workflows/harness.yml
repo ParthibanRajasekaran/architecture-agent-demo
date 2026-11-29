@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
 
+# Least privilege: a read-only token. On the pull_request event, pull requests from forks
+# get no secrets. Never switch this to pull_request_target: it runs with write access.
+permissions:
+  contents: read
+
 jobs:
   scripted-demo:
     runs-on: ubuntu-latest
@@ -26,8 +31,12 @@ jobs:
     # The independent evaluator. It runs the gate CODE, the protected-path list, the
     # acceptance tests and the policy lock from the base branch (.trusted), and only
     # evaluates the pull request's checkout as the workspace. A pull request therefore
-    # cannot approve its own policy or sensor change. Make this job a required status
-    # check and enable "Require review from Code Owners" in branch protection.
+    # cannot redefine its evaluation criteria, provided this workflow is protected too:
+    # the pull_request event runs the workflow file from the pull request itself, so make
+    # this job a required status check and require Code Owner review for .github/**.
+    # Stronger: an organisation ruleset that requires this workflow from a protected repo.
+    # Residual risk: the acceptance build runs the pull request's code on this runner.
+    # Isolate it in its own job or container if the code is untrusted.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
@@ -44,4 +53,4 @@ jobs:
       - name: Completion gate (trusted code, trusted policy)
         env:
           HARNESS_RUNS: ${{ runner.temp }}/harness-runs
-        run: python3 .trusted/harness/harness.py gate --workspace .
+        run: python3 .trusted/harness/harness.py gate --trusted .trusted --workspace .

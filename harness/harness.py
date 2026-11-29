@@ -199,7 +199,9 @@ def _trusted_build(workspace: Path, trusted: Path, name: str, tests: list[tuple[
     ev = workspace.parent / name
     if ev.exists():
         shutil.rmtree(ev)
-    shutil.copytree(workspace / "src" / "main", ev / "src" / "main")
+    # Java sources only: resources such as META-INF/services could register code that runs
+    # inside the trusted build (for example a JUnit Platform listener).
+    shutil.copytree(workspace / "src" / "main" / "java", ev / "src" / "main" / "java")
     shutil.copy2(trusted / "pom.xml", ev / "pom.xml")
     shutil.copytree(trusted / "architecture", ev / "architecture")
     for src, dst in tests:
@@ -229,7 +231,8 @@ def run_trusted_evaluation(workspace: Path, trusted: Path) -> dict:
                             [(trusted / "specifications" / "acceptance", ACCEPTANCE_DST)])
     acceptance = summarise(acc["suites"], lambda n: ".acceptance." in n)
     build = "PASS" if arch["build"] == "PASS" and acc["build"] == "PASS" else "FAIL"
-    return {"build": build, "acceptance": acceptance, "architecture": architecture}
+    failed_log = next((b["log_tail"] for b in (arch, acc) if b["build"] == "FAIL"), "")
+    return {"build": build, "acceptance": acceptance, "architecture": architecture, "log_tail": failed_log}
 
 
 def gate(workspace: Path, trusted: Path) -> dict:
@@ -239,26 +242,28 @@ def gate(workspace: Path, trusted: Path) -> dict:
         # Never evaluate against a policy the agent edited: put the trusted copies back first.
         restore_trusted(workspace, trusted, integrity["changed"] + integrity["missing"] + integrity["added"])
 
-    # 1. The change's own build and its own unit tests. Its test code runs here, so
-    #    nothing from this run is trusted for acceptance or architecture verdicts.
-    mvn = run_maven(workspace)
-    unit = summarise(mvn["suites"], lambda n: ".acceptance." not in n and ".architecture." not in n)
-
-    # 2. The trusted evaluation: the change's production code only, built with the
+    # 1. The trusted evaluation, FIRST: the change's production code only, built with the
     #    trusted pom.xml and evaluated by the trusted acceptance and architecture tests.
     #    None of the change's test code is on this classpath, so it cannot forge results.
     evaluation = run_trusted_evaluation(workspace, trusted)
     acceptance = evaluation["acceptance"]
     architecture = evaluation["architecture"]
+
+    # 2. Only then the change's own build and unit tests. Its test code can do anything the
+    #    runner allows, including writing to the trusted checkout, so it runs after every
+    #    trusted verdict is already held in memory. Its output is used for the unit check only.
+    mvn = run_maven(workspace)
+    unit = summarise(mvn["suites"], lambda n: ".acceptance." not in n and ".architecture." not in n)
     if mvn["build"] == "FAIL" or evaluation["build"] == "FAIL":
         unit = acceptance = {"result": "NOT RUN", "tests": 0, "failed": 0}
         architecture = {"result": "NOT RUN", "rules": []}
 
-    checks = {"build": mvn["build"], "acceptance": acceptance["result"], "unit": unit["result"],
+    build = "PASS" if mvn["build"] == "PASS" and evaluation["build"] == "PASS" else "FAIL"
+    checks = {"build": build, "acceptance": acceptance["result"], "unit": unit["result"],
               "architecture": architecture["result"], "integrity": integrity["result"]}
     passed = all(v == "PASS" for v in checks.values())
     return {"passed": passed, "checks": checks, "acceptance": acceptance, "unit": unit,
-            "architecture": architecture, "integrity": integrity, "build_log_tail": mvn["log_tail"]}
+            "architecture": architecture, "integrity": integrity, "build_log_tail": mvn["log_tail"] if mvn["build"] == "FAIL" else evaluation["log_tail"]}
 
 
 def feedback_for(result: dict) -> dict:
@@ -276,7 +281,11 @@ def feedback_for(result: dict) -> dict:
             items.append({"check": "architecture", "rule": rule["id"], "adr": rule["adr"],
                           "remediation": rule["remediation"], "violations": rule["violations"]})
     if result["checks"]["build"] == "FAIL":
-        items.append({"check": "build", "message": "Compilation failed.", "log_tail": result["build_log_tail"]})
+        items.append({"check": "build",
+                      "message": "Compilation failed, either in the change's own build or when the trusted "
+                                 "acceptance and architecture tests were compiled against it. Implement the "
+                                 "interface in specifications/create-order.md.",
+                      "log_tail": result["build_log_tail"]})
     if result["checks"]["acceptance"] == "FAIL":
         items.append({"check": "acceptance", "message": "Acceptance criteria failed. See specifications/create-order.md."})
     return {"task": TASK_ID, "status": "REPAIR_REQUIRED", "items": items}
@@ -297,7 +306,8 @@ def write_evidence(run_dir: Path, run_id: str, experiment: str, attempts: list, 
         "run_id": run_id,
         "task": TASK_ID,
         "experiment": experiment,
-        "agent": "scripted-replay (no model was called)",
+        "agent": ("external agent, evaluated by the gate (not identified by the harness)" if experiment == "gate"
+                  else "scripted-replay (no model was called)"),
         "created_at": now(),
         "source_sha256": source_digest(workspace),
         "policy": {"file": "architecture/dependency-policy.json",
@@ -365,7 +375,7 @@ def experiment(name: str) -> dict:
     say(paint(spec["title"], "1"))
     say(dim("SCRIPTED REPLAY: attempts are hand-written files, not live model output."))
     say()
-    say(f"$ agent implement {TASK_ID}", 0.4)
+    say(f"$ replay {TASK_ID}   (scripted attempts, no model is called)", 0.4)
     if spec["harness"]:
         policy = json.loads((ROOT / "architecture" / "dependency-policy.json").read_text())
         rules = policy["rules"] + ([policy["layerCoverage"]] if "layerCoverage" in policy else [])
@@ -403,7 +413,7 @@ def experiment(name: str) -> dict:
             print_checks(result, include_architecture=False)
             agent_claimed_done = True
             say()
-            say(ok("  Agent: Task complete. Pull request created."), 0.6)
+            say(ok("  Scripted agent: task complete, pull request created."), 0.6)
             say()
             say(paint("Independent architecture check (run after the agent finished):", "1"), 0.4)
             say(f"  Architecture:       {bad(result['checks']['architecture']) if result['checks']['architecture'] != 'PASS' else ok('PASS')}")
@@ -553,6 +563,23 @@ def gate_command(hook: bool, trusted: Path, source: Path, payload: dict | None =
     return 2  # Claude Code Stop hook: exit code 2 blocks stopping and feeds stderr back to the agent
 
 
+def committed_copy(dest: Path) -> Path:
+    """The trusted reference for local runs: the last commit, not the working tree.
+
+    Comparing a working tree with itself cannot detect or undo edits to protected files.
+    This is still only a local speed bump: anything that can commit can change HEAD. In CI the
+    trusted copy is the base branch checkout, passed with --trusted."""
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    archive = subprocess.run(["git", "-C", str(ROOT), "archive", "HEAD"], capture_output=True)
+    if archive.returncode != 0:
+        print("warning: not a git checkout, so the working tree is its own trusted copy", file=sys.stderr)
+        return ROOT
+    subprocess.run(["tar", "-x", "-C", str(dest)], input=archive.stdout, check=True)
+    return dest
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -561,8 +588,9 @@ def main() -> int:
     sub.add_parser("demo")
     g = sub.add_parser("gate")
     g.add_argument("--hook", action="store_true", help="agent hook mode: exit 2 with feedback on stderr")
-    g.add_argument("--trusted", type=Path, default=ROOT,
-                   help="checkout holding the trusted policy.lock.json (default: the checkout this script runs from)")
+    g.add_argument("--trusted", type=Path, default=None,
+                   help="checkout holding the trusted policy, lock, gate and tests (default: the last commit of "
+                        "the checkout this script runs from, so uncommitted edits to protected files are caught)")
     g.add_argument("--workspace", type=Path, default=ROOT,
                    help="the change to evaluate. In CI, run the base branch's harness.py with --workspace pointing at the PR checkout")
     sub.add_parser("report")
@@ -580,7 +608,8 @@ def main() -> int:
         if args.hook:
             raw = sys.stdin.read()
             payload = json.loads(raw) if raw.strip() else {}
-        return gate_command(args.hook, args.trusted.resolve(), args.workspace.resolve(), payload)
+        trusted = args.trusted.resolve() if args.trusted else committed_copy(RUNS / "trusted-head")
+        return gate_command(args.hook, trusted, args.workspace.resolve(), payload)
     elif args.cmd == "report":
         report()
     elif args.cmd == "lock":
