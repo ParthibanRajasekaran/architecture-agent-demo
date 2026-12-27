@@ -18,3 +18,5 @@ exporter is the production step.
 
 All other spans are children of the `invoke_agent` root span. Token attributes are omitted because the
 experiments are scripted replays and no model is called.
+
+The CI gate scope is described under "Trusted evaluation".
