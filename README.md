@@ -76,7 +76,7 @@ python3 harness/harness.py gate          # evaluate the current working tree, ex
   request cannot redefine its evaluation criteria, provided the gate and the environment it runs in are
   protected as well. See "Trusted evaluation" below.
 
-To try it, give an agent `specifications/create-order.md` on a fresh copy of this repo.
+`main` now contains an implementation of `add-order-endpoint` that passes the gate. To try the task from scratch, start from commit `b84dd31` or earlier and give an agent `specifications/create-order.md`.
 
 ## Threat model (what stops an agent gaming the gate)
 
