@@ -209,7 +209,7 @@ def _trusted_build(workspace: Path, trusted: Path, name: str, tests: list[tuple[
     return ev, run_maven(ev)
 
 
-def run_trusted_evaluation(workspace: Path, trusted: Path) -> dict:
+def run_trusted_evaluation(workspace: Path, trusted: Path, with_acceptance: bool = True) -> dict:
     # Architecture sensor: its own build. ArchUnit reads bytecode without loading the
     # classes, so none of the change's code executes in the build that writes this verdict.
     arch_tests = Path("src/test/java/com/example/orders/architecture")
@@ -226,17 +226,48 @@ def run_trusted_evaluation(workspace: Path, trusted: Path) -> dict:
                         "policyVersion": report["policyVersion"], "rules": report["rules"]}
 
     # Acceptance: a separate, later build. It must execute the change's code, so it can
-    # never influence the architecture verdict above.
-    _, acc = _trusted_build(workspace, trusted, "trusted-acceptance",
-                            [(trusted / "specifications" / "acceptance", ACCEPTANCE_DST)])
-    acceptance = summarise(acc["suites"], lambda n: ".acceptance." in n)
+    # never influence the architecture verdict above. Skipped only when the change leaves
+    # production code untouched (see task_in_scope), so there is nothing to accept.
+    if with_acceptance:
+        _, acc = _trusted_build(workspace, trusted, "trusted-acceptance",
+                                [(trusted / "specifications" / "acceptance", ACCEPTANCE_DST)])
+        acceptance = summarise(acc["suites"], lambda n: ".acceptance." in n)
+    else:
+        acc = {"build": "PASS", "log_tail": ""}
+        acceptance = {"result": "SKIPPED", "tests": 0, "failed": 0}
     build = "PASS" if arch["build"] == "PASS" and acc["build"] == "PASS" else "FAIL"
     failed_log = next((b["log_tail"] for b in (arch, acc) if b["build"] == "FAIL"), "")
     return {"build": build, "acceptance": acceptance, "architecture": architecture, "log_tail": failed_log}
 
 
-def gate(workspace: Path, trusted: Path) -> dict:
-    """The completion gate. Runs outside the agent's control, against trusted policy."""
+def tree_digest(root: Path) -> str:
+    h = hashlib.sha256()
+    for f in sorted(root.rglob("*")):
+        if f.is_file():
+            h.update(f.relative_to(root).as_posix().encode())
+            h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def task_in_scope(workspace: Path, trusted: Path) -> bool:
+    """True when the change touches production code relative to the trusted copy.
+
+    The comparison uses the trusted checkout, never anything the change controls, so a change
+    cannot opt out by editing a flag. A change that adds, edits or deletes a production source
+    file is claiming to deliver the task and gets the full gate. One that leaves production code
+    identical (docs, agent instructions, policy) has nothing to accept; it still gets the
+    integrity, architecture, build and unit checks."""
+    src = Path("src") / "main" / "java"
+    ws, tr = workspace / src, trusted / src
+    return tree_digest(ws) != tree_digest(tr) if ws.exists() and tr.exists() else True
+
+
+def gate(workspace: Path, trusted: Path, scope: str = "task") -> dict:
+    """The completion gate. Runs outside the agent's control, against trusted policy.
+
+    scope "task" always requires acceptance. scope "auto" skips acceptance when the change leaves
+    production code untouched. Local and agent runs use "task"; CI uses "auto"."""
+    with_acceptance = scope == "task" or task_in_scope(workspace, trusted)
     integrity = check_integrity(workspace, trusted)
     if integrity["result"] == "FAIL":
         # Never evaluate against a policy the agent edited: put the trusted copies back first.
@@ -245,7 +276,7 @@ def gate(workspace: Path, trusted: Path) -> dict:
     # 1. The trusted evaluation, FIRST: the change's production code only, built with the
     #    trusted pom.xml and evaluated by the trusted acceptance and architecture tests.
     #    None of the change's test code is on this classpath, so it cannot forge results.
-    evaluation = run_trusted_evaluation(workspace, trusted)
+    evaluation = run_trusted_evaluation(workspace, trusted, with_acceptance)
     acceptance = evaluation["acceptance"]
     architecture = evaluation["architecture"]
 
@@ -261,8 +292,8 @@ def gate(workspace: Path, trusted: Path) -> dict:
     build = "PASS" if mvn["build"] == "PASS" and evaluation["build"] == "PASS" else "FAIL"
     checks = {"build": build, "acceptance": acceptance["result"], "unit": unit["result"],
               "architecture": architecture["result"], "integrity": integrity["result"]}
-    passed = all(v == "PASS" for v in checks.values())
-    return {"passed": passed, "checks": checks, "acceptance": acceptance, "unit": unit,
+    passed = all(v in ("PASS", "SKIPPED") for v in checks.values())
+    return {"passed": passed, "acceptance_skipped": not with_acceptance, "checks": checks, "acceptance": acceptance, "unit": unit,
             "architecture": architecture, "integrity": integrity, "build_log_tail": mvn["log_tail"] if mvn["build"] == "FAIL" else evaluation["log_tail"]}
 
 
@@ -523,16 +554,19 @@ def ensure_lock() -> None:
         sys.exit("harness/policy.lock.json is missing. A human must run: python3 harness/harness.py lock")
 
 
-def gate_command(hook: bool, trusted: Path, source: Path, payload: dict | None = None) -> int:
+def gate_command(hook: bool, trusted: Path, source: Path, payload: dict | None = None, scope: str = "task") -> int:
     ensure_lock()
     run_id = f"gate-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     run_dir = RUNS / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     trace = Trace(run_id, "gate")
     workspace = prepare_workspace(run_dir / "workspace", source)
-    result = gate(workspace, trusted)
+    result = gate(workspace, trusted, scope)
     trace.span("harness.evaluate", {f"harness.check.{k}": v for k, v in result["checks"].items()})
     out = sys.stderr if hook else sys.stdout
+    if result["passed"] and result["acceptance_skipped"]:
+        print("Completion gate PASS (scope: no production code changed, acceptance not evaluated, no evidence written).", file=out)
+        return 0
     if result["passed"]:
         evidence = write_evidence(run_dir, run_id, "gate", [{"number": 1, "checks": result["checks"]}],
                                   result, workspace, True, "PASS", False)
@@ -591,6 +625,9 @@ def main() -> int:
     g.add_argument("--trusted", type=Path, default=None,
                    help="checkout holding the trusted policy, lock, gate and tests (default: the last commit of "
                         "the checkout this script runs from, so uncommitted edits to protected files are caught)")
+    g.add_argument("--scope", choices=("task", "auto"), default="task",
+                   help="task (default): acceptance always required. auto (CI): skip acceptance when the change "
+                        "leaves production code identical to the trusted copy")
     g.add_argument("--workspace", type=Path, default=ROOT,
                    help="the change to evaluate. In CI, run the base branch's harness.py with --workspace pointing at the PR checkout")
     sub.add_parser("report")
@@ -609,7 +646,7 @@ def main() -> int:
             raw = sys.stdin.read()
             payload = json.loads(raw) if raw.strip() else {}
         trusted = args.trusted.resolve() if args.trusted else committed_copy(RUNS / "trusted-head")
-        return gate_command(args.hook, trusted, args.workspace.resolve(), payload)
+        return gate_command(args.hook, trusted, args.workspace.resolve(), payload, args.scope)
     elif args.cmd == "report":
         report()
     elif args.cmd == "lock":
