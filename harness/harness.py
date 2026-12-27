@@ -570,7 +570,8 @@ def gate_command(hook: bool, trusted: Path, source: Path, payload: dict | None =
     if result["passed"]:
         evidence = write_evidence(run_dir, run_id, "gate", [{"number": 1, "checks": result["checks"]}],
                                   result, workspace, True, "PASS", False)
-        print(f"Completion gate PASS. Evidence: {evidence.relative_to(ROOT)}", file=out)
+        shown = evidence.relative_to(ROOT) if evidence.is_relative_to(ROOT) else evidence
+        print(f"Completion gate PASS. Evidence: {shown}", file=out)
         (RUNS / ".hook-blocks").unlink(missing_ok=True)
         return 0
 
