@@ -106,6 +106,12 @@ The acceptance tests do execute production code, as any test must, in a separate
 Solo forks: "Require review from Code Owners" needs a second owner (or an admin bypass), because GitHub
 does not let you approve your own pull request.
 
+CI runs the gate with `--scope auto`. A pull request that leaves `src/main/java` identical to the base branch
+has no task to accept, so acceptance is skipped; integrity, architecture, build and unit checks still run, and
+a change to a protected file still fails integrity. Any change to production code gets the full gate. The
+comparison is made against the base branch checkout, so a pull request cannot opt out. Local and agent runs
+default to `--scope task`, which always requires acceptance.
+
 To change policy legitimately: open a PR that edits `architecture/`, get code-owner review, and have a human
 run `HARNESS_LOCK_APPROVED=1 python3 harness/harness.py lock` in that PR. The CI gate will flag the protected
 change against the base branch lock, which is exactly the signal reviewers should see.
