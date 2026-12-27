@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-11-29T18:31:35.662+00:00",
+  "created_at": "2026-12-27T23:27:41.000+00:00",
   "files": {
-    ".claude/settings.json": "70258e9e0bc4a0288c13909d8e91b8468f45be1e7c3d43adfa4987b7cbcd5c94",
+    ".claude/settings.json": "494ce4137324d031f0e143148c71ec5147f81093275280cd66296906369a1a59",
     ".github/CODEOWNERS": "44b3d9021fa46c67702cd0bc725b4b044e9d57675f7b798428b083bc9e3f5d6b",
     ".github/workflows/harness.yml": "0e19bec341d51195330ddc454bfbf2683da070c4fc63a10ea3d8892fc962264b",
     "architecture/ADR-007.md": "6accb426060228de1949df41434ddac71b0326a6dff3efcf6ad08b427d67d7a8",

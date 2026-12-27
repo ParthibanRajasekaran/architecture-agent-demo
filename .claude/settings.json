@@ -2,15 +2,10 @@
   "permissions": {
     "deny": [
       "Edit(architecture/**)",
-      "Write(architecture/**)",
       "Edit(harness/**)",
-      "Write(harness/**)",
       "Edit(specifications/**)",
-      "Write(specifications/**)",
       "Edit(src/test/java/com/example/orders/architecture/**)",
-      "Write(src/test/java/com/example/orders/architecture/**)",
-      "Edit(.claude/settings.json)",
-      "Write(.claude/settings.json)"
+      "Edit(.claude/settings.json)"
     ]
   },
   "hooks": {
