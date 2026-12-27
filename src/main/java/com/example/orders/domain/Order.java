@@ -21,3 +21,4 @@ public record Order(String id, String customerId, List<OrderLine> lines) {
         return lines.stream().mapToLong(OrderLine::subtotalCents).sum();
     }
 }
+// throwaway: confirm full gate applies
