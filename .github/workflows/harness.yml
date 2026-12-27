@@ -53,4 +53,4 @@ jobs:
       - name: Completion gate (trusted code, trusted policy)
         env:
           HARNESS_RUNS: ${{ runner.temp }}/harness-runs
-        run: python3 .trusted/harness/harness.py gate --trusted .trusted --workspace .
+        run: python3 .trusted/harness/harness.py gate --trusted .trusted --workspace . --scope auto
