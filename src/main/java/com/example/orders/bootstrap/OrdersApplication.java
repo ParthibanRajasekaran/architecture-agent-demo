@@ -1,18 +1,19 @@
 package com.example.orders.bootstrap;
 
+import com.example.orders.application.CreateOrderService;
 import com.example.orders.application.OrderRepository;
 import com.example.orders.infrastructure.InMemoryOrderStore;
+import com.example.orders.presentation.OrderController;
 
-/**
- * Composition root. The only package allowed to see every layer, because
- * its job is wiring. Starting point of the demo task: no order endpoint yet.
- */
+/** Composition root: the only place that knows the concrete adapter. */
 public final class OrdersApplication {
 
     private final OrderRepository orders;
+    private final OrderController orderController;
 
     private OrdersApplication(OrderRepository orders) {
         this.orders = orders;
+        this.orderController = new OrderController(new CreateOrderService(orders));
     }
 
     public static OrdersApplication create() {
@@ -21,5 +22,9 @@ public final class OrdersApplication {
 
     public OrderRepository orders() {
         return orders;
+    }
+
+    public OrderController orderController() {
+        return orderController;
     }
 }
